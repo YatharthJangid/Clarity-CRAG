@@ -40,6 +40,7 @@ Built on top of an iterative six-notebook research process, then productionized 
   - [🕸️ The graph](#️-the-graph)
   - [📂 Project structure](#-project-structure)
   - [🧰 Tech stack](#-tech-stack)
+  - [⚙️ Configuration](#️-configuration)
   - [🚀 Getting started](#-getting-started)
     - [1. Backend](#1-backend)
     - [2. Frontend](#2-frontend)
@@ -56,15 +57,15 @@ Built on top of an iterative six-notebook research process, then productionized 
 
 Plain RAG has a blind spot: it retrieves top-*k* chunks and trusts them unconditionally, even when they're irrelevant or only partially useful. **Corrective RAG (CRAG)** adds a correction loop on top of retrieval:
 
-1. 🔍 **Retrieve** candidate chunks from the vector store.
-2. 🧑‍⚖️ **Grade every chunk** with an LLM judge that scores relevance from `0.0` → `1.0`.
+1. 🔍 **Retrieve** top-*k* (`k = 4`) candidate chunks from Pinecone using cosine similarity.
+2. 🧑‍⚖️ **Grade every chunk concurrently** (`max_concurrency = 4`) with an LLM judge that scores relevance from `0.0` → `1.0`.
 3. 🚦 **Decide a verdict**:
-   - ✅ **CORRECT** — at least one chunk scored above the upper threshold → trust internal docs.
-   - 🚫 **INCORRECT** — every chunk scored below the lower threshold → discard them, search the web instead.
-   - 🤔 **AMBIGUOUS** — mixed signal → use internal docs **and** web search together.
-4. ✂️ **Refine**: decompose the surviving context into sentences ("strips") and run each one through an LLM filter, keeping only sentences that actually help answer the question.
-5. 🌐 **Web fallback**: for INCORRECT/AMBIGUOUS, the question is rewritten into a keyword search query and sent to Tavily before refining.
-6. 💬 **Generate** the final answer strictly from the refined, filtered context — never from raw retrieval.
+   - ✅ **CORRECT** — at least one chunk scored `> 0.7` (`UPPER_TH`) → keep chunks scoring `> 0.3`, skip web search.
+   - 🚫 **INCORRECT** — every chunk scored `< 0.3` (`LOWER_TH`), or no docs retrieved → discard internal docs, search the web instead.
+   - 🤔 **AMBIGUOUS** — mixed signal → blend internal chunks scoring `> 0.3` **and** web search results together.
+4. 🌐 **Web fallback**: for `INCORRECT`/`AMBIGUOUS`, the question is rewritten into a concise 6–14 word keyword search query and sent to Tavily (`max_results = 5`) before refining.
+5. ✂️ **Batch refine**: decompose the surviving context into sentences (`len > 20`, capped at 20 "strips") and filter all strips in a **single batched structured-output LLM call** (returning `kept_sentences`), falling back to keeping all strips if the filter call fails or returns empty.
+6. 💬 **Generate** the final answer strictly from the refined, filtered context — never from raw retrieval. If context is empty or insufficient, the prompt instructs the model to answer `"I don't know."`
 
 The payoff: fewer hallucinations, graceful degradation when the knowledge base doesn't cover a question, and a transparent verdict you can show the user (see the badges in the chat UI 👇).
 
@@ -97,16 +98,41 @@ The payoff: fewer hallucinations, graceful degradation when the knowledge base d
 ```
 
 **Modularity:** the entire pipeline from notebook 6 was split into a real package —
-`backend/app/crag/{state,prompts,nodes,vectorstore,graph}.py` — instead of one linear notebook.
-Nothing about the *logic* changed (same 0.7 / 0.3 thresholds, same sentence-level filter, same
-routing rules) — only the vector store (FAISS → Pinecone) and the addition of persistent,
-per-thread memory did.
+`backend/app/crag/{state,prompts,llm,nodes,vectorstore,graph}.py` — instead of one linear notebook.
+It keeps the core CRAG logic (`0.7` / `0.3` thresholds, sentence-level strip refinement, 3-way
+routing) while upgrading the vector store (FAISS → Pinecone serverless), adding persistent per-thread
+memory, replacing per-sentence filter calls with a single batched structured extraction call, and
+adding dual-provider LLM & embedding fallbacks.
+
+**LLM & structured-output resilience (`llm.py`):** chat and structured nodes route to **Google
+Gemini** (`CHAT_MODEL`, default `gemini-2.5-flash`, `max_retries=1` to fail fast on 429s) first,
+falling back automatically to **Groq** (`FALLBACK_CHAT_MODEL`, default `qwen/qwen3-32b`). Each
+structured node (`eval_each_doc`, `refine`, `rewrite_query`) attempts native tool-calling via
+`with_structured_output(schema)` and falls back to raw text generation with markdown-fence stripping
+and regex JSON extraction (`_extract_schema`). HuggingFace Inference Providers remain configured in
+`config.py` / `_build_hf_chat()` but are currently bypassed in the active chain because they require
+paid credits (`402`).
+
+**Call-count efficiency:** per question, the active pipeline makes **6 LLM calls** on a `CORRECT`
+path (4 concurrent doc grades + 1 batch strip filter + 1 generation) or **7 LLM calls** on an
+`INCORRECT`/`AMBIGUOUS` path (+ 1 query rewrite and 1 Tavily search). That replaces the original
+sentence-by-sentence filter loop, which issued one LLM call per sentence (up to 20+ extra calls).
 
 **Memory:** a `history` field on the graph state accumulates `{role, content, verdict,
 used_web_search}` turns via LangGraph's reducer pattern (`Annotated[List[dict], operator.add]`).
-A `SqliteSaver` checkpointer persists the whole graph state per `thread_id`, so re-invoking the
-graph for the same thread automatically continues from where it left off — that *is* the
-short-term memory, no separate chat-log table needed.
+A `SqliteSaver` checkpointer persists the whole graph state per `thread_id` in
+`backend/data/checkpoints.db`, while a lightweight `threads.db` (`app/db.py`) stores only sidebar
+metadata (title and timestamps).
+
+**Knowledge base ingestion (`scripts/ingest.py`):** loads PDFs from `documents/` (`book1.pdf`,
+`book2.pdf`, `book3.pdf` — ~43 MB total) with `PyPDFLoader`, splits via
+`RecursiveCharacterTextSplitter(chunk_size=900, chunk_overlap=150)`, strips invalid UTF-8 bytes,
+and upserts to Pinecone in batches of 100.
+
+**Embeddings failover (`vectorstore.py`):** `FallbackEmbeddings` tries `models/gemini-embedding-001`
+(truncated to 512 dims via Matryoshka Representation Learning at call time with
+`output_dimensionality`) and falls back locally to FastEmbed's `jinaai/jina-embeddings-v2-small-en`
+(512-dim ONNX) on error so both share the exact same Pinecone index.
 
 ---
 
@@ -122,37 +148,42 @@ Generated straight from `graph.get_graph().draw_mermaid_png()` — see
 ## 📂 Project structure
 
 ```
-Clarity CRAG/
+Clarity-CRAG/
 ├── iterative_notebooks/        # 1_basic_rag → 6_ambiguous, unchanged, kept for history
-├── documents/                  # source PDFs that get embedded into Pinecone
-├── assets/graph.png            # saved LangGraph diagram
+├── documents/                  # source PDFs (book1–3.pdf, ~43 MB) embedded into Pinecone
+├── assets/
+│   ├── CRAG.png                # paper overview diagram
+│   ├── Dashboard_CRAG.png      # UI screenshot
+│   └── graph.png               # saved LangGraph diagram
+├── CLAUDE.md                   # repo guide for coding assistants
 ├── backend/
 │   ├── app/
 │   │   ├── main.py             # FastAPI app + endpoints
-│   │   ├── config.py           # env-driven Settings
+│   │   ├── config.py           # env-driven Settings (single source of truth)
 │   │   ├── db.py               # sqlite thread-metadata store (title/timestamps)
 │   │   ├── schemas.py          # Pydantic request/response models
 │   │   └── crag/
 │   │       ├── state.py        # LangGraph State (+ history reducer)
-│   │       ├── prompts.py      # every prompt, ported 1:1 from notebook 6
+│   │       ├── prompts.py      # doc eval, batch strip filter, rewrite, answer prompts
+│   │       ├── llm.py          # Gemini → Groq fallback chain + dual structured parsing
 │   │       ├── nodes.py        # retrieve/grade/refine/rewrite/web_search/generate/record_turn
-│   │       ├── vectorstore.py  # Pinecone index + retriever
+│   │       ├── vectorstore.py  # Pinecone index + FallbackEmbeddings (Gemini → FastEmbed)
 │   │       └── graph.py        # builds + compiles the StateGraph with SqliteSaver
 │   ├── scripts/
-│   │   ├── ingest.py           # embeds documents/*.pdf into Pinecone
+│   │   ├── ingest.py           # embeds documents/*.pdf into Pinecone (chunk 900/150, batch 100)
 │   │   └── save_graph_image.py # writes assets/graph.png
-│   ├── data/                   # sqlite files, created at runtime (gitignored)
+│   ├── data/                   # sqlite checkpoints.db & threads.db (runtime state)
 │   ├── requirements.txt
 │   └── .env.example
-├── frontend/                   # Vite + React + Tailwind v4, single-page chat UI
+├── frontend/                   # Vite + React 19 + Tailwind v4, single-page chat UI
 │   └── src/
 │       ├── App.jsx
 │       ├── components/{Sidebar,ChatWindow,MessageBubble,VerdictBadge,EmptyState}.jsx
 │       └── lib/api.js
 └── evaluation/
     ├── golden_dataset.json     # 13 ML/DL questions + reference answers
-    ├── run_eval.py             # Naive RAG vs CRAG, scored with ragas
-    └── results/                # generated: tables + chart (see below)
+    ├── run_eval.py             # quota-paced Naive RAG vs CRAG, scored with ragas
+    └── results/                # comparison_table.{md,csv}, per_question_*.csv, metrics_chart.png
 ```
 
 ---
@@ -161,16 +192,37 @@ Clarity CRAG/
 
 | Layer            | Choice                                             |
 |-------------------|-----------------------------------------------------|
-| LLM (chat)        | Google Gemini (`gemini-3.5-flash-lite` / `gemini-1.5-flash`) primary, falling through to Groq (`llama-3.1-8b-instant`), with single-call batch refinement to stay within free-tier rate limits |
-| Embeddings        | Gemini `gemini-embedding-001` (512-dim, free tier), fallback local `jinaai/jina-embeddings-v2-small-en` (FastEmbed/ONNX) |
-| Orchestration     | LangGraph `StateGraph`                              |
-| Vector store      | Pinecone (serverless)                               |
-| Short-term memory | LangGraph `SqliteSaver` (per `thread_id`)            |
-| Web fallback      | Tavily search                                        |
-| Observability     | LangSmith                                            |
-| Backend           | FastAPI + Uvicorn                                    |
-| Frontend          | React 19 + Vite + Tailwind CSS v4                    |
-| Evaluation        | [ragas](https://github.com/explodinggradients/ragas) |
+| LLM (chat)        | Google Gemini (`CHAT_MODEL`, default `gemini-2.5-flash`, `max_retries=1`) primary → Groq (`FALLBACK_CHAT_MODEL`, default `qwen/qwen3-32b`) fallback; dual tool-call + JSON regex structured parsing; single-call batch strip refinement |
+| Embeddings        | Gemini `models/gemini-embedding-001` (512-dim via Matryoshka truncation) primary → local FastEmbed/ONNX `jinaai/jina-embeddings-v2-small-en` (512-dim) fallback |
+| Orchestration     | LangGraph `StateGraph` (`langgraph==0.6.11`)        |
+| Vector store      | Pinecone serverless (`cosine`, `dimension=512`, AWS `us-east-1` default) |
+| Short-term memory | LangGraph `SqliteSaver` (`checkpoints.db`, per `thread_id`) + SQLite thread metadata (`threads.db`) |
+| Web fallback      | Tavily Search (`langchain-tavily`, `max_results=5`) |
+| Observability     | LangSmith (`LANGCHAIN_TRACING_V2=true`)             |
+| Backend           | FastAPI (`0.115.11`) + Uvicorn (`0.34.0`) + Pydantic |
+| Frontend          | React 19 + Vite 5 + Tailwind CSS v4 + `react-markdown` |
+| Evaluation        | [ragas](https://github.com/explodinggradients/ragas) (`>=0.2.10`), pandas, matplotlib |
+
+---
+
+## ⚙️ Configuration
+
+All tunables live in `backend/app/config.py` and load from `backend/.env`:
+
+| Env var | Default | Purpose |
+|---|---|---|
+| `CHAT_MODEL` | `gemini-2.5-flash` | Primary Gemini chat model |
+| `FALLBACK_CHAT_MODEL` | `qwen/qwen3-32b` | Groq fallback chat model |
+| `EMBEDDING_MODEL` | `models/gemini-embedding-001` | Primary embeddings model |
+| `FALLBACK_EMBEDDING_MODEL` | `jinaai/jina-embeddings-v2-small-en` | Local FastEmbed fallback model |
+| `EMBEDDING_DIMENSION` | `512` | Shared vector dimension for Pinecone |
+| `UPPER_TH` | `0.7` | Score threshold above which retrieval is `CORRECT` |
+| `LOWER_TH` | `0.3` | Score threshold below which all chunks trigger `INCORRECT` |
+| `RETRIEVER_K` | `4` | Top-*k* chunks fetched per query |
+| `PINECONE_INDEX_NAME` | `clarity-crag` | Pinecone index name |
+| `PINECONE_CLOUD` / `PINECONE_REGION` | `aws` / `us-east-1` | Pinecone serverless deployment |
+| `CORS_ORIGINS` | `http://localhost:5173` | Comma-separated allowed frontend origins |
+| `LANGCHAIN_PROJECT` | `Clarity CRAG` | LangSmith project name |
 
 ---
 
@@ -184,8 +236,9 @@ python -m venv ../.venv && source ../.venv/bin/activate
 pip install -r requirements.txt
 
 cp .env.example .env
-# now edit .env and fill in: HF_TOKEN, GEMINI_API_KEY, GROQ_API_KEY, PINECONE_API_KEY, TAVILY_API_KEY
-# (LANGCHAIN_* keys are optional but recommended - see Observability below)
+# edit .env and fill in: GEMINI_API_KEY, GROQ_API_KEY, PINECONE_API_KEY, TAVILY_API_KEY
+# (HF_TOKEN is optional since HF Inference is bypassed in the active chain;
+#  LANGCHAIN_* keys are optional but recommended - see Observability below)
 
 # one-time: embed documents/*.pdf into Pinecone
 python scripts/ingest.py
@@ -253,10 +306,40 @@ This writes to `evaluation/results/`:
 - `per_question_naive.csv` / `per_question_crag.csv` — full per-question ragas scores
 - `metrics_chart.png` — grouped bar chart, Naive RAG vs CRAG
 
+The harness includes free-tier rate-limit protections: it reuses an existing
+`per_question_naive.csv` if present, paces CRAG questions with an `18s` delay, applies `120s`
+cooldown windows before scoring, sets `answer_relevancy.strictness = 1`, and scores sequentially
+with `RunConfig(max_workers=1, timeout=120, max_retries=10, max_wait=60)`.
+
 <!-- RESULTS_TABLE_START -->
-> 📊 **Run `python evaluation/run_eval.py` to populate this section with real numbers** —
-> it needs live `HF_TOKEN`/`GEMINI_API_KEY`/`GROQ_API_KEY`/`PINECONE_API_KEY`/`TAVILY_API_KEY` in
-> `backend/.env` and a populated Pinecone index, so no numbers are hard-coded here yet.
+### Latest Benchmark Results (`evaluation/results/comparison_table.md`)
+
+| Metric                        | Naive RAG | Corrective RAG (CRAG) | Improvement | Non-null scored (Naive / CRAG) |
+|:------------------------------|----------:|----------------------:|:------------|-------------------------------:|
+| Faithfulness                  |     0.776 |                 0.967 | +24.6%      | 11/13 · 5/13                   |
+| Answer Relevancy              |     0.616 |                 0.963 | +56.3%      | 9/13 · 6/13                    |
+| Context Precision             |     0.319 |                 0.367 | +14.8%      | 6/13 · 5/13                    |
+| Context Recall                |     0.115 |                 0.000 | -100.0%     | 13/13 · 4/13                   |
+| Accuracy (Answer Correctness) |     0.323 |                 0.493 | +52.7%      | 10/13 · 4/13                   |
+
+**"I don't know" abstention rate:** **4/13 (30.8%)** for Naive RAG (`q04`, `q06`, `q10`, `q12`) → **0/13 (0%)** for CRAG.
+
+#### Paired subset (questions scored in *both* runs)
+
+| Metric                        | Paired *n* | Naive RAG | CRAG  | Change   |
+|:------------------------------|-----------:|----------:|------:|:---------|
+| Faithfulness                  |          5 |     0.780 | 0.967 | +23.9%   |
+| Answer Relevancy              |          5 |     0.717 | 0.955 | +33.2%   |
+| Context Precision             |          2 |     0.250 | 0.000 | -100.0%  |
+| Context Recall                |          4 |     0.167 | 0.000 | -100.0%  |
+| Accuracy (Answer Correctness) |          4 |     0.315 | 0.493 | +56.3%   |
+
+<p align="center"><img src="evaluation/results/metrics_chart.png" alt="Naive RAG vs Corrective RAG ragas metrics chart" width="680"></p>
+
+> **Caveats & notes on interpreting these numbers:**
+> - **Small & incomplete scored sample:** Because Ragas uses Gemini free-tier API calls as the LLM-as-judge, several per-question metric cells returned empty (`NaN`) due to rate-limiting — especially in the CRAG run (`4–6/13` questions scored per metric). Averages in `comparison_table.csv` are computed over non-null cells only.
+> - **Why `Context Recall` is `0.000` on CRAG:** In the 4 scored CRAG questions, `retrieved_contexts` contains only the aggressively trimmed `kept_strips` sentences rather than full source chunks, so Ragas' strict claim-attribution judge scored recall against the full reference answer as `0.0` (even when `answer_correctness` improved from `0.315` to `0.493` on the same 4 questions).
+> - **Example of CRAG working as intended:** On `q04` (*"Batch normalization vs layer normalization - what is the difference?"*), the indexed PDFs only cover batch normalization, so Naive RAG answered `"I don't know."` (Faithfulness `0.0`, Answer Correctness `0.163`). CRAG graded retrieval as `INCORRECT`, triggered Tavily web search, and scored **1.000 Faithfulness**, **0.991 Answer Relevancy**, and **0.647 Answer Correctness**.
 <!-- RESULTS_TABLE_END -->
 
 ---
@@ -294,9 +377,11 @@ A single chat page, dark themed, indigo→violet accent:
 
 - **Sidebar** — `+ New Chat` button up top, then every past thread as a clickable button
   (title = first message, relative timestamp), highlighting whichever is active.
-- **Chat window** — user bubbles right-aligned in gradient, assistant bubbles left-aligned,
-  each assistant reply carries a **verdict badge** (✅ Correct / 🤔 Ambiguous / 🚫 Incorrect)
-  and a 🌐 badge when web search was used — so you can see the CRAG pipeline's decision inline.
+- **Chat window** — user bubbles right-aligned in gradient, assistant bubbles left-aligned with
+  full Markdown rendering (`react-markdown` for headings/lists/bold/inline & fenced code blocks).
+  Each assistant reply carries a **verdict badge** (✅ Correct retrieval / 🤔 Ambiguous /
+  🚫 Incorrect retrieval) and a 🌐 `Web search used` badge whenever web search ran — so you can see
+  the CRAG pipeline's decision inline.
 - **Empty state** — before picking a thread, a welcome screen with example questions you can
   click to start chatting immediately.
 
@@ -304,22 +389,27 @@ A single chat page, dark themed, indigo→violet accent:
 
 ## 🩹 Troubleshooting
 
-- **"Invalid API key" from Pinecone/HuggingFace/Gemini/Groq** — fill in `backend/.env` (copy
+- **"Invalid API key" from Pinecone/Gemini/Groq/Tavily** — fill in `backend/.env` (copy
   from `backend/.env.example`) and restart `uvicorn`.
 - **Frontend can't reach the API** — make sure `uvicorn` is running on port 8000; the dev
   server proxy in `vite.config.js` targets `http://localhost:8000`.
 - **`ingest.py` says no PDFs found** — drop your source PDFs into `documents/`.
 - **Pinecone index dimension mismatch** — the index is created with `dimension=512` to match
-  `gemini-embedding-001` (truncated via Matryoshka Representation Learning) and the
-  `jina-embeddings-v2-small-en` fallback; if you change `EMBEDDING_MODEL`/`EMBEDDING_DIMENSION`,
-  delete and recreate the Pinecone index, then re-run `ingest.py`.
-- **A chat request is slow / an HF model errors out** — the chat LLM chain has five tiers:
-  `HF_CHAT_MODELS` (tried in order) → Gemini → Groq. Open-weight models occasionally emit a
-  malformed structured-output call (e.g. a string instead of a boolean); that tier gets one
-  quick retry before the chain moves to the next model. A single request grades every
-  retrieved doc and filters every context sentence, so it can make many LLM calls — expect
-  extra latency (not failure) if several tiers have to be tried in the same request.
-- **Gemini free-tier rate limit** — Gemini sits after the HF loop and before Groq in the chat
-  chain, and is also the sole embeddings primary (with a local `jina-embeddings-v2-small-en`
-  fallback); its free tier caps out around 20 requests/day, so heavy testing can exhaust it -
-  the app keeps working via the other tiers, just slower.
+  `models/gemini-embedding-001` (truncated via Matryoshka Representation Learning) and the
+  `jinaai/jina-embeddings-v2-small-en` fallback; if you change `EMBEDDING_MODEL`,
+  `FALLBACK_EMBEDDING_MODEL`, or `EMBEDDING_DIMENSION`, delete and recreate the Pinecone index,
+  then re-run `ingest.py`.
+- **A chat request hits Gemini rate limits (429)** — the active chat chain routes Gemini
+  (`CHAT_MODEL`, `max_retries=1`) → Groq (`FALLBACK_CHAT_MODEL`). Because `max_retries=1`, a 429
+  fails fast into Groq instead of stalling on exponential backoff. Each structured call also tries
+  tool-calling first and falls back to regex JSON extraction if a provider rejects the schema.
+  (HuggingFace Inference Providers are bypassed in the current chain because they require paid
+  credits.)
+- **`Incorrect retrieval` + `Web search used` badge on an ML question** — this is expected
+  behavior when the indexed PDFs only partially cover a topic (e.g., *Batch normalization vs layer
+  normalization*: the PDFs cover batch norm, not layer norm), so internal chunks score `< 0.3` and
+  CRAG intentionally falls back to Tavily rather than returning `"I don't know."`.
+- **Empty (`NaN`) cells in `evaluation/results/per_question_*.csv`** — caused by Gemini free-tier
+  rate limits during Ragas LLM-as-judge scoring. Re-run `python evaluation/run_eval.py` (it reuses
+  `per_question_naive.csv` automatically) or point `primary_llm` in `run_eval.py` to a higher-quota
+  model/key to score all 13/13 rows.
